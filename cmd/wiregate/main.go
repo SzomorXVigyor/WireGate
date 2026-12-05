@@ -17,10 +17,14 @@ import (
 	"time"
 
 	"github.com/SzomorXVigyor/WireGate/internal/api"
+	"github.com/SzomorXVigyor/WireGate/internal/firewall"
 	"github.com/SzomorXVigyor/WireGate/internal/wgmanager"
 )
 
-const maxRequestBodyBytes = 1 << 20 // 1 MiB
+const (
+	maxRequestBodyBytes = 1 << 20 // 1 MiB
+	minAuthTokenLen     = 16
+)
 
 func main() {
 	healthcheck := flag.Bool("healthcheck", false, "run /healthz probe and exit")
@@ -35,24 +39,106 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	agentPort := parseInt(firstNonEmpty(os.Getenv("WIREGATE_PORT"), os.Getenv("WG_AGENT_PORT")), 9100)
+	agentPort, err := parsePort(firstNonEmpty(os.Getenv("WIREGATE_PORT"), os.Getenv("WG_AGENT_PORT")), 9100)
+	if err != nil {
+		slog.Error("invalid_agent_port", "error", err)
+		os.Exit(1)
+	}
 	wgIface := getEnv("WG_INTERFACE", "wg0")
+	if err := firewall.ValidateInterfaceName(wgIface); err != nil {
+		slog.Error("invalid_wg_interface", "iface", wgIface, "error", err)
+		os.Exit(1)
+	}
 	ethIface := getEnv("WG_CONTROL_IFACE", "eth0")
+	if err := firewall.ValidateInterfaceName(ethIface); err != nil {
+		slog.Error("invalid_control_interface", "iface", ethIface, "error", err)
+		os.Exit(1)
+	}
 	authToken := firstNonEmpty(os.Getenv("WIREGATE_AUTH_TOKEN"), os.Getenv("VPN_AGENT_AUTH_TOKEN"))
 	if authToken == "" {
 		slog.Error("missing_required_env", "key", "WIREGATE_AUTH_TOKEN / VPN_AGENT_AUTH_TOKEN")
 		os.Exit(1)
 	}
+	if len(authToken) < minAuthTokenLen {
+		slog.Error("weak_auth_token", "min_length", minAuthTokenLen)
+		os.Exit(1)
+	}
 
 	mgr := wgmanager.NewManager(wgmanager.OSRunner{}, wgIface, ethIface, agentPort)
 	if orchIP := strings.TrimSpace(os.Getenv("WG_ORCHESTRATOR_IP")); orchIP != "" {
-		mgr.SetOrchestratorIP(orchIP)
+		if err := mgr.SetOrchestratorIP(orchIP); err != nil {
+			slog.Error("invalid_orchestrator_ip", "error", err)
+			os.Exit(1)
+		}
 	}
 	if err := mgr.ApplyBootstrapFirewall(ctx); err != nil {
 		slog.Error("wiregate_bootstrap_firewall_failed", "error", err)
 		os.Exit(1)
 	}
 
+	// Bind control API strictly to eth0 IPv4 so VPN peers on wg0 can NEVER reach :9100
+	bindAddr, err := resolveInterfaceBindAddr(ethIface, agentPort)
+	if err != nil {
+		slog.Error("resolve_control_bind_failed", "iface", ethIface, "error", err)
+		os.Exit(1)
+	}
+	lis, err := net.Listen("tcp4", bindAddr)
+	if err != nil {
+		slog.Error("listen_control_failed", "addr", bindAddr, "error", err)
+		os.Exit(1)
+	}
+
+	// Bind localhost-only healthcheck probe synchronously so bind failures are logged and fatal.
+	probeLis, err := net.Listen("tcp4", "127.0.0.1:9101")
+	if err != nil {
+		_ = lis.Close()
+		slog.Error("listen_probe_failed", "addr", "127.0.0.1:9101", "error", err)
+		os.Exit(1)
+	}
+
+	srv := &http.Server{
+		Handler:           requestLogger(newControlHandler(mgr, authToken)),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	probeMux := http.NewServeMux()
+	probeMux.HandleFunc("GET /healthz", healthzHandler)
+	probeSrv := &http.Server{
+		Handler:           probeMux,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		IdleTimeout:       30 * time.Second,
+	}
+	go func() {
+		if err := probeSrv.Serve(probeLis); err != nil && err != http.ErrServerClosed {
+			slog.Error("wiregate_probe_server_error", "error", err)
+			stop()
+		}
+	}()
+
+	go func() {
+		slog.Info("wiregate_listening", "addr", lis.Addr().String(), "wg_iface", wgIface, "control_iface", ethIface)
+		if err := srv.Serve(lis); err != nil && err != http.ErrServerClosed {
+			slog.Error("wiregate_server_error", "error", err)
+			stop()
+		}
+	}()
+
+	<-ctx.Done()
+	slog.Info("wiregate_shutting_down")
+	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = srv.Shutdown(shutCtx)
+	_ = probeSrv.Shutdown(shutCtx)
+	mgr.Teardown(shutCtx)
+	slog.Info("wiregate_stopped")
+}
+
+func newControlHandler(mgr *wgmanager.Manager, authToken string) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", healthzHandler)
 
@@ -88,6 +174,10 @@ func main() {
 			return
 		}
 		if err := mgr.UpsertPeer(r.Context(), req); err != nil {
+			if api.IsNotConfiguredError(err) {
+				http.Error(w, err.Error(), http.StatusConflict)
+				return
+			}
 			if api.IsValidationError(err) {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
@@ -109,6 +199,10 @@ func main() {
 			return
 		}
 		if err := mgr.RemovePeer(r.Context(), req.PublicKey); err != nil {
+			if api.IsNotConfiguredError(err) {
+				http.Error(w, err.Error(), http.StatusConflict)
+				return
+			}
 			if api.IsValidationError(err) {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
@@ -130,55 +224,7 @@ func main() {
 		writeJSON(w, http.StatusOK, st)
 	}))
 
-	// Bind control API strictly to eth0 IPv4 so VPN peers on wg0 can NEVER reach :9100
-	bindAddr, err := resolveInterfaceBindAddr(ethIface, agentPort)
-	if err != nil {
-		slog.Error("resolve_control_bind_failed", "iface", ethIface, "error", err)
-		os.Exit(1)
-	}
-	lis, err := net.Listen("tcp4", bindAddr)
-	if err != nil {
-		slog.Error("listen_control_failed", "addr", bindAddr, "error", err)
-		os.Exit(1)
-	}
-
-	srv := &http.Server{
-		Handler:           requestLogger(mux),
-		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       15 * time.Second,
-		WriteTimeout:      30 * time.Second,
-		IdleTimeout:       60 * time.Second,
-	}
-
-	// Localhost-only healthcheck probe
-	probeMux := http.NewServeMux()
-	probeMux.HandleFunc("GET /healthz", healthzHandler)
-	probeSrv := &http.Server{
-		Addr:              "127.0.0.1:9101",
-		Handler:           probeMux,
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       10 * time.Second,
-		WriteTimeout:      10 * time.Second,
-		IdleTimeout:       30 * time.Second,
-	}
-	go func() { _ = probeSrv.ListenAndServe() }()
-
-	go func() {
-		slog.Info("wiregate_listening", "addr", lis.Addr().String(), "wg_iface", wgIface, "control_iface", ethIface)
-		if err := srv.Serve(lis); err != nil && err != http.ErrServerClosed {
-			slog.Error("wiregate_server_error", "error", err)
-			stop()
-		}
-	}()
-
-	<-ctx.Done()
-	slog.Info("wiregate_shutting_down")
-	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_ = srv.Shutdown(shutCtx)
-	_ = probeSrv.Shutdown(shutCtx)
-	mgr.Teardown(shutCtx)
-	slog.Info("wiregate_stopped")
+	return mux
 }
 
 func setupLogger(service, levelStr string) {
@@ -218,11 +264,11 @@ func requireBearerToken(expected string, next http.Handler) http.Handler {
 	expectedBytes := []byte(expected)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		authz := strings.TrimSpace(r.Header.Get("Authorization"))
-		if !strings.HasPrefix(authz, "Bearer ") {
+		if len(authz) <= 7 || !strings.EqualFold(authz[:7], "Bearer ") {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		got := []byte(strings.TrimSpace(strings.TrimPrefix(authz, "Bearer ")))
+		got := []byte(strings.TrimSpace(authz[7:]))
 		if subtle.ConstantTimeCompare(got, expectedBytes) != 1 {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
@@ -297,9 +343,14 @@ func getEnv(k, fallback string) string {
 	return fallback
 }
 
-func parseInt(raw string, fallback int) int {
-	if n, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && n > 0 {
-		return n
+func parsePort(raw string, fallback int) (int, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return fallback, nil
 	}
-	return fallback
+	n, err := strconv.Atoi(s)
+	if err != nil || n < 1 || n > 65535 {
+		return 0, fmt.Errorf("invalid port %q: must be between 1 and 65535", raw)
+	}
+	return n, nil
 }

@@ -1,3 +1,4 @@
+// Package api defines the HTTP request, response, and typed error contracts for WireGate.
 package api
 
 import (
@@ -5,6 +6,14 @@ import (
 	"fmt"
 	"time"
 )
+
+// ErrNotConfigured indicates that a live peer mutation was attempted before POST /v1/configure succeeded.
+var ErrNotConfigured = errors.New("wireguard server interface is not configured yet")
+
+// IsNotConfiguredError reports whether err indicates the WireGuard interface is not yet configured (HTTP 409).
+func IsNotConfiguredError(err error) bool {
+	return errors.Is(err, ErrNotConfigured)
+}
 
 // ValidationError marks an error as safe to return to the API caller with HTTP 400.
 type ValidationError struct {
@@ -82,7 +91,7 @@ type UpsertPeerRequest struct {
 	ReplacePublicKey string   `json:"replacePublicKey,omitempty"`
 }
 
-// PeerStatus captures live kernel WireGuard peer telemetry from `wg show wg0 dump`.
+// PeerStatus captures live kernel WireGuard peer telemetry from `wg show <iface>`.
 type PeerStatus struct {
 	PublicKey           string     `json:"publicKey"`
 	Endpoint            string     `json:"endpoint,omitempty"`

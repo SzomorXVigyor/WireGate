@@ -1,3 +1,4 @@
+// Package wgmanager manages the kernel WireGuard interface, peer lifecycle, and firewall state for WireGate.
 package wgmanager
 
 import (
@@ -5,6 +6,7 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"log/slog"
 	"net/netip"
 	"os/exec"
 	"strconv"
@@ -16,15 +18,20 @@ import (
 	"github.com/SzomorXVigyor/WireGate/internal/firewall"
 )
 
-const connectedHandshakeThreshold = 180 * time.Second
+const (
+	connectedHandshakeThreshold = 180 * time.Second
+	minPeerPrefixBits           = 24 // Cap peer AllowedIPs to /24../32 to prevent /16 route hijacking
+)
 
 // CommandRunner abstracts exec.CommandContext for deterministic unit testing.
 type CommandRunner interface {
 	Run(ctx context.Context, stdin string, name string, args ...string) (string, error)
 }
 
+// OSRunner executes external commands via os/exec.
 type OSRunner struct{}
 
+// Run executes name with args and optional stdin, returning stdout or an error with captured stderr.
 func (OSRunner) Run(ctx context.Context, stdin string, name string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
 	if stdin != "" {
@@ -55,11 +62,14 @@ type Manager struct {
 	startedAt      time.Time
 	configured     bool
 	subnet         netip.Prefix
+	serverIP       netip.Addr
 	publicKey      string
 	listenPort     int
+	peerPrefixes   map[string][]netip.Prefix
 	nowFn          func() time.Time
 }
 
+// NewManager creates a WireGuard Manager for iface/ethIface on agentPort.
 func NewManager(runner CommandRunner, iface, ethIface string, agentPort int) *Manager {
 	if runner == nil {
 		runner = OSRunner{}
@@ -70,24 +80,31 @@ func NewManager(runner CommandRunner, iface, ethIface string, agentPort int) *Ma
 	if ethIface == "" {
 		ethIface = "eth0"
 	}
-	if agentPort <= 0 {
+	if agentPort < 1 || agentPort > 65535 {
 		agentPort = 9100
 	}
 	return &Manager{
-		runner:    runner,
-		iface:     iface,
-		ethIface:  ethIface,
-		agentPort: agentPort,
-		startedAt: time.Now().UTC(),
-		nowFn:     func() time.Time { return time.Now().UTC() },
+		runner:       runner,
+		iface:        iface,
+		ethIface:     ethIface,
+		agentPort:    agentPort,
+		startedAt:    time.Now().UTC(),
+		peerPrefixes: make(map[string][]netip.Prefix),
+		nowFn:        func() time.Time { return time.Now().UTC() },
 	}
 }
 
 // SetOrchestratorIP restricts HTTP control INPUT rules strictly to the orchestrator's IPv4 address on eth0.
-func (m *Manager) SetOrchestratorIP(ip string) {
+// Returns an error if ip is non-empty and not a valid IPv4 address.
+func (m *Manager) SetOrchestratorIP(ip string) error {
+	validIP, err := firewall.ValidateOrchestratorIP(ip)
+	if err != nil {
+		return err
+	}
 	m.mu.Lock()
-	m.orchestratorIP = strings.TrimSpace(ip)
+	m.orchestratorIP = validIP
 	m.mu.Unlock()
+	return nil
 }
 
 // ApplyBootstrapFirewall loads fail-closed default DROP policies for IPv4 (and best-effort IPv6)
@@ -95,12 +112,17 @@ func (m *Manager) SetOrchestratorIP(ip string) {
 func (m *Manager) ApplyBootstrapFirewall(ctx context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	v4 := firewall.BuildBootstrapIPTablesRestore(m.agentPort, m.ethIface, m.orchestratorIP)
+	v4, err := firewall.BuildBootstrapIPTablesRestore(m.agentPort, m.ethIface, m.orchestratorIP)
+	if err != nil {
+		return fmt.Errorf("build bootstrap iptables rules: %w", err)
+	}
 	if _, err := m.runner.Run(ctx, v4, "iptables-restore"); err != nil {
 		return fmt.Errorf("apply bootstrap iptables-restore: %w", err)
 	}
 	v6 := firewall.BuildIP6TablesDropRestore()
-	_, _ = m.runner.Run(ctx, v6, "ip6tables-restore")
+	if _, err := m.runner.Run(ctx, v6, "ip6tables-restore"); err != nil {
+		slog.Warn("ip6tables_restore_failed", "phase", "bootstrap", "error", err)
+	}
 	return nil
 }
 
@@ -126,39 +148,78 @@ func (m *Manager) ConfigureServer(ctx context.Context, req api.ConfigureServerRe
 	if err != nil || !srvAddr.Is4() || !maskedSubnet.Contains(srvAddr) {
 		return nil, api.ValidationErrorf("serverIp %q must be inside %s", req.ServerIP, maskedSubnet)
 	}
-	for _, p := range req.Peers {
-		if err := validatePeerSpec(p, maskedSubnet); err != nil {
-			return nil, err
+	if relayStr := strings.TrimSpace(req.SystemRelayIP); relayStr != "" {
+		if relayAddr, rerr := netip.ParseAddr(relayStr); rerr != nil || !relayAddr.Is4() || !maskedSubnet.Contains(relayAddr) {
+			return nil, api.ValidationErrorf("systemRelayIp %q must be an IPv4 address inside %s", req.SystemRelayIP, maskedSubnet)
 		}
 	}
+
 	listenPort := req.ListenPort
-	if listenPort < 1 || listenPort > 65535 {
+	if listenPort == 0 {
 		listenPort = 51820
-	}
-	mtu := req.MTU
-	if mtu < 1280 || mtu > 1420 {
-		mtu = 1420
+	} else if listenPort < 1 || listenPort > 65535 {
+		return nil, api.ValidationErrorf("listenPort %d must be between 1 and 65535", req.ListenPort)
 	}
 
-	// 1. Apply atomic iptables L3 isolation rules (*filter before *mangle) and IPv6 DROP
-	// BEFORE creating/raising wg0 or adding peers so traffic is never forwarded unprotected.
-	rules, err := firewall.BuildIPTablesRestore(maskedSubnet.String(), req.SystemRelayIP, listenPort, m.agentPort, m.iface, m.ethIface, m.orchestratorIP)
+	mtu := req.MTU
+	if mtu == 0 {
+		mtu = 1420
+	} else if mtu < 1280 || mtu > 1420 {
+		return nil, api.ValidationErrorf("mtu %d must be between 1280 and 1420", req.MTU)
+	}
+
+	desiredPrefixes := make(map[string][]netip.Prefix, len(req.Peers))
+	for _, p := range req.Peers {
+		pk := strings.TrimSpace(p.PublicKey)
+		if _, dup := desiredPrefixes[pk]; dup {
+			return nil, api.ValidationErrorf("duplicate peer publicKey %q", pk)
+		}
+		prefixes, verr := validatePeerSpec(p, maskedSubnet, srvAddr)
+		if verr != nil {
+			return nil, verr
+		}
+		if err := checkPeerPrefixOverlap(prefixes, desiredPrefixes, "", ""); err != nil {
+			return nil, err
+		}
+		desiredPrefixes[pk] = prefixes
+	}
+
+	// Build iptables rules BEFORE mutating any kernel state so validation errors leave existing state intact.
+	rules, err := firewall.BuildIPTablesRestore(maskedSubnet.String(), listenPort, m.agentPort, m.iface, m.ethIface, m.orchestratorIP)
 	if err != nil {
 		return nil, api.WrapValidationError(err)
 	}
+
+	wasConfigured := m.configured
+	prevServerIP := m.serverIP
+	stateMutated := false
+	linkTouched := false
+	defer func() {
+		if retErr == nil || !stateMutated {
+			return
+		}
+		if linkTouched && !wasConfigured {
+			_, _ = m.runner.Run(context.Background(), "", "ip", "link", "set", "down", "dev", m.iface)
+		}
+		// Invalidate in-memory state after any partial kernel mutation so subsequent UpsertPeer/RemovePeer
+		// calls return 409 Conflict and GetStatus reports configured=false until a clean reconfigure succeeds.
+		m.configured = false
+		m.subnet = netip.Prefix{}
+		m.serverIP = netip.Addr{}
+		m.publicKey = ""
+		m.listenPort = 0
+		m.peerPrefixes = make(map[string][]netip.Prefix)
+	}()
+
+	// 1. Apply atomic iptables L3 isolation rules (*filter before *mangle) and IPv6 DROP
+	// BEFORE creating/raising wg0 or adding peers so traffic is never forwarded unprotected.
+	stateMutated = true
 	if _, err := m.runner.Run(ctx, rules, "iptables-restore"); err != nil {
 		return nil, fmt.Errorf("apply iptables-restore: %w", err)
 	}
-	_, _ = m.runner.Run(ctx, firewall.BuildIP6TablesDropRestore(), "ip6tables-restore")
-
-	// If anything fails after modifying wg0 while not previously configured, ensure wg0 stays DOWN.
-	wasConfigured := m.configured
-	linkTouched := false
-	defer func() {
-		if retErr != nil && linkTouched && !wasConfigured {
-			_, _ = m.runner.Run(context.Background(), "", "ip", "link", "set", "down", "dev", m.iface)
-		}
-	}()
+	if _, err := m.runner.Run(ctx, firewall.BuildIP6TablesDropRestore(), "ip6tables-restore"); err != nil {
+		slog.Warn("ip6tables_restore_failed", "phase", "configure", "error", err)
+	}
 
 	// 2. Ensure wg0 link exists and assign server /16 address (keep link DOWN on initial configure until key & peers are set)
 	if _, err := m.runner.Run(ctx, "", "ip", "link", "show", "dev", m.iface); err != nil {
@@ -169,6 +230,11 @@ func (m *Manager) ConfigureServer(ctx context.Context, req api.ConfigureServerRe
 	linkTouched = true
 	if _, err := m.runner.Run(ctx, "", "ip", "address", "replace", fmt.Sprintf("%s/16", srvAddr.String()), "dev", m.iface); err != nil {
 		return nil, fmt.Errorf("assign wg address: %w", err)
+	}
+	if wasConfigured && prevServerIP.IsValid() && prevServerIP != srvAddr {
+		if _, err := m.runner.Run(ctx, "", "ip", "address", "del", fmt.Sprintf("%s/16", prevServerIP.String()), "dev", m.iface); err != nil {
+			return nil, fmt.Errorf("remove previous wg address %s/16: %w", prevServerIP.String(), err)
+		}
 	}
 
 	// 3. Configure server listen port and private key purely via stdin (zero disk writes)
@@ -181,26 +247,20 @@ func (m *Manager) ConfigureServer(ctx context.Context, req api.ConfigureServerRe
 	if err != nil {
 		return nil, fmt.Errorf("list existing wg peers: %w", err)
 	}
-	desiredSet := make(map[string]struct{}, len(req.Peers))
-	for _, p := range req.Peers {
-		pk := strings.TrimSpace(p.PublicKey)
-		if pk != "" {
-			desiredSet[pk] = struct{}{}
-		}
-	}
 	for _, line := range strings.Split(existingPeersOut, "\n") {
 		pk := strings.TrimSpace(line)
 		if pk == "" {
 			continue
 		}
-		if _, keep := desiredSet[pk]; !keep {
+		if _, keep := desiredPrefixes[pk]; !keep {
 			if _, err := m.runner.Run(ctx, "", "wg", "set", m.iface, "peer", pk, "remove"); err != nil {
 				return nil, fmt.Errorf("remove stale peer %s: %w", pk, err)
 			}
 		}
 	}
 	for _, p := range req.Peers {
-		if err := m.applyPeerLocked(ctx, p, maskedSubnet); err != nil {
+		pk := strings.TrimSpace(p.PublicKey)
+		if err := m.applyPeerLocked(ctx, pk, strings.TrimSpace(p.PresharedKey), desiredPrefixes[pk]); err != nil {
 			return nil, err
 		}
 	}
@@ -218,6 +278,8 @@ func (m *Manager) ConfigureServer(ctx context.Context, req api.ConfigureServerRe
 	m.publicKey = strings.TrimSpace(pubOut)
 	m.listenPort = listenPort
 	m.subnet = maskedSubnet
+	m.serverIP = srvAddr
+	m.peerPrefixes = desiredPrefixes
 	m.configured = true
 
 	return &api.ConfigureServerResponse{
@@ -228,14 +290,15 @@ func (m *Manager) ConfigureServer(ctx context.Context, req api.ConfigureServerRe
 	}, nil
 }
 
-// UpsertPeer live-adds, updates, or atomically replaces a WireGuard peer on kernel wg0.
+// UpsertPeer live-adds, updates, or atomically rotates a WireGuard peer on kernel wg0.
 func (m *Manager) UpsertPeer(ctx context.Context, req api.UpsertPeerRequest) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if !m.configured {
-		return fmt.Errorf("vpn server interface %s is not configured yet", m.iface)
+		return fmt.Errorf("%w (%s)", api.ErrNotConfigured, m.iface)
 	}
-	if err := validatePeerSpec(req.Peer, m.subnet); err != nil {
+	prefixes, err := validatePeerSpec(req.Peer, m.subnet, m.serverIP)
+	if err != nil {
 		return err
 	}
 	replacePK := strings.TrimSpace(req.ReplacePublicKey)
@@ -244,9 +307,28 @@ func (m *Manager) UpsertPeer(ctx context.Context, req api.UpsertPeerRequest) err
 		if err := validateWGKey(replacePK, "replacePublicKey"); err != nil {
 			return err
 		}
-		_, _ = m.runner.Run(ctx, "", "wg", "set", m.iface, "peer", replacePK, "remove")
 	}
-	return m.applyPeerLocked(ctx, req.Peer, m.subnet)
+	if err := checkPeerPrefixOverlap(prefixes, m.peerPrefixes, newPK, replacePK); err != nil {
+		return err
+	}
+
+	// Add/update the new peer FIRST so kernel WireGuard atomically moves AllowedIPs
+	// without taking the peer offline if adding the new key fails.
+	if err := m.applyPeerLocked(ctx, newPK, strings.TrimSpace(req.Peer.PresharedKey), prefixes); err != nil {
+		return err
+	}
+	if m.peerPrefixes == nil {
+		m.peerPrefixes = make(map[string][]netip.Prefix)
+	}
+	m.peerPrefixes[newPK] = prefixes
+
+	if replacePK != "" && replacePK != newPK {
+		delete(m.peerPrefixes, replacePK)
+		if _, err := m.runner.Run(ctx, "", "wg", "set", m.iface, "peer", replacePK, "remove"); err != nil {
+			return fmt.Errorf("remove rotated peer %s: %w", replacePK, err)
+		}
+	}
+	return nil
 }
 
 // RemovePeer live-removes a peer public key from kernel wg0.
@@ -254,14 +336,17 @@ func (m *Manager) RemovePeer(ctx context.Context, publicKey string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if !m.configured {
-		return nil
+		return fmt.Errorf("%w (%s)", api.ErrNotConfigured, m.iface)
 	}
 	pk := strings.TrimSpace(publicKey)
 	if err := validateWGKey(pk, "publicKey"); err != nil {
 		return err
 	}
-	_, err := m.runner.Run(ctx, "", "wg", "set", m.iface, "peer", pk, "remove")
-	return err
+	if _, err := m.runner.Run(ctx, "", "wg", "set", m.iface, "peer", pk, "remove"); err != nil {
+		return err
+	}
+	delete(m.peerPrefixes, pk)
+	return nil
 }
 
 func validateWGKey(raw, field string) error {
@@ -276,41 +361,61 @@ func validateWGKey(raw, field string) error {
 	return nil
 }
 
-func validatePeerSpec(p api.PeerSpec, subnet netip.Prefix) error {
+func validatePeerSpec(p api.PeerSpec, subnet netip.Prefix, serverIP netip.Addr) ([]netip.Prefix, error) {
 	if err := validateWGKey(p.PublicKey, "peer publicKey"); err != nil {
-		return err
+		return nil, err
 	}
 	if strings.TrimSpace(p.PresharedKey) != "" {
 		if err := validateWGKey(p.PresharedKey, "peer presharedKey"); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	if len(p.AllowedIPs) == 0 {
-		return api.NewValidationError("peer requires at least one allowedIp")
+		return nil, api.NewValidationError("peer requires at least one allowedIp")
 	}
+	out := make([]netip.Prefix, 0, len(p.AllowedIPs))
 	for _, raw := range p.AllowedIPs {
 		cp, err := netip.ParsePrefix(strings.TrimSpace(raw))
 		if err != nil || !cp.Addr().Is4() {
-			return api.ValidationErrorf("invalid IPv4 allowedIp %q", raw)
+			return nil, api.ValidationErrorf("invalid IPv4 allowedIp %q", raw)
 		}
-		if subnet.IsValid() && (cp.Bits() < subnet.Bits() || !subnet.Contains(cp.Masked().Addr())) {
-			return api.ValidationErrorf("peer allowedIp %q is outside VPN subnet %s", raw, subnet)
+		masked := cp.Masked()
+		if masked.Bits() < minPeerPrefixBits {
+			return nil, api.ValidationErrorf("peer allowedIp %q prefix /%d is too broad (maximum /%d)", raw, masked.Bits(), minPeerPrefixBits)
+		}
+		if subnet.IsValid() && (masked.Bits() < subnet.Bits() || !subnet.Contains(masked.Addr())) {
+			return nil, api.ValidationErrorf("peer allowedIp %q is outside VPN subnet %s", raw, subnet)
+		}
+		if serverIP.IsValid() && masked.Contains(serverIP) {
+			return nil, api.ValidationErrorf("peer allowedIp %q cannot include serverIp %s", raw, serverIP)
+		}
+		out = append(out, masked)
+	}
+	return out, nil
+}
+
+func checkPeerPrefixOverlap(candidate []netip.Prefix, existing map[string][]netip.Prefix, ignorePK, ignoreReplacePK string) error {
+	for pk, prefixes := range existing {
+		if pk == ignorePK || (ignoreReplacePK != "" && pk == ignoreReplacePK) {
+			continue
+		}
+		for _, c := range candidate {
+			for _, e := range prefixes {
+				if c.Overlaps(e) {
+					return api.ValidationErrorf("peer allowedIp %s overlaps existing peer %s (%s)", c, pk, e)
+				}
+			}
 		}
 	}
 	return nil
 }
 
-func (m *Manager) applyPeerLocked(ctx context.Context, p api.PeerSpec, subnet netip.Prefix) error {
-	if err := validatePeerSpec(p, subnet); err != nil {
-		return err
-	}
-	pk := strings.TrimSpace(p.PublicKey)
-	cleaned := make([]string, 0, len(p.AllowedIPs))
-	for _, raw := range p.AllowedIPs {
-		cleaned = append(cleaned, strings.TrimSpace(raw))
+func (m *Manager) applyPeerLocked(ctx context.Context, pk, psk string, prefixes []netip.Prefix) error {
+	cleaned := make([]string, 0, len(prefixes))
+	for _, pfx := range prefixes {
+		cleaned = append(cleaned, pfx.String())
 	}
 	allowed := strings.Join(cleaned, ",")
-	psk := strings.TrimSpace(p.PresharedKey)
 	if psk != "" {
 		_, err := m.runner.Run(ctx, psk+"\n", "wg", "set", m.iface, "peer", pk, "preshared-key", "/dev/stdin", "allowed-ips", allowed)
 		return err
@@ -319,7 +424,8 @@ func (m *Manager) applyPeerLocked(ctx context.Context, p api.PeerSpec, subnet ne
 	return err
 }
 
-// GetStatus reads live interface & peer handshake/traffic telemetry via `wg show wg0 dump`.
+// GetStatus reads live interface & peer handshake/traffic telemetry using secret-free
+// `wg show <iface> <subcommand>` queries so private and preshared keys are never read into memory.
 func (m *Manager) GetStatus(ctx context.Context) (*api.ServerStatusResponse, error) {
 	m.mu.Lock()
 	configured := m.configured
@@ -336,15 +442,42 @@ func (m *Manager) GetStatus(ctx context.Context) (*api.ServerStatusResponse, err
 		}, nil
 	}
 
-	dump, err := m.runner.Run(ctx, "", "wg", "show", iface, "dump")
+	pubKeyOut, err := m.runner.Run(ctx, "", "wg", "show", iface, "public-key")
 	if err != nil {
-		return nil, fmt.Errorf("wg dump failed: %w", err)
+		return nil, fmt.Errorf("wg show public-key failed: %w", err)
 	}
-	resp, err := ParseWGDump(dump, iface, uptime, m.nowFn())
+	listenPortOut, err := m.runner.Run(ctx, "", "wg", "show", iface, "listen-port")
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("wg show listen-port failed: %w", err)
 	}
-	return resp, nil
+	endpointsOut, err := m.runner.Run(ctx, "", "wg", "show", iface, "endpoints")
+	if err != nil {
+		return nil, fmt.Errorf("wg show endpoints failed: %w", err)
+	}
+	allowedIPsOut, err := m.runner.Run(ctx, "", "wg", "show", iface, "allowed-ips")
+	if err != nil {
+		return nil, fmt.Errorf("wg show allowed-ips failed: %w", err)
+	}
+	handshakesOut, err := m.runner.Run(ctx, "", "wg", "show", iface, "latest-handshakes")
+	if err != nil {
+		return nil, fmt.Errorf("wg show latest-handshakes failed: %w", err)
+	}
+	transferOut, err := m.runner.Run(ctx, "", "wg", "show", iface, "transfer")
+	if err != nil {
+		return nil, fmt.Errorf("wg show transfer failed: %w", err)
+	}
+
+	return ParseWGShowStatus(
+		iface,
+		pubKeyOut,
+		listenPortOut,
+		endpointsOut,
+		allowedIPsOut,
+		handshakesOut,
+		transferOut,
+		uptime,
+		m.nowFn(),
+	), nil
 }
 
 // Teardown removes wg0 cleanly on container shutdown.
@@ -354,87 +487,143 @@ func (m *Manager) Teardown(ctx context.Context) {
 	if m.configured {
 		_, _ = m.runner.Run(ctx, "", "ip", "link", "delete", "dev", m.iface)
 		m.configured = false
+		m.subnet = netip.Prefix{}
+		m.serverIP = netip.Addr{}
+		m.publicKey = ""
+		m.listenPort = 0
+		m.peerPrefixes = make(map[string][]netip.Prefix)
 	}
 }
 
-// ParseWGDump parses the tab-separated output of `wg show <iface> dump`.
-// Line 1 (interface): private-key \t public-key \t listen-port \t fwmark
-// Line 2+ (peers):    public-key \t preshared-key \t endpoint \t allowed-ips \t latest-handshake \t transfer-rx \t transfer-tx \t persistent-keepalive
-func ParseWGDump(dump, iface string, uptimeSeconds int64, now time.Time) (*api.ServerStatusResponse, error) {
+// ParseWGShowStatus combines the secret-free outputs of `wg show <iface>` subcommands
+// (public-key, listen-port, endpoints, allowed-ips, latest-handshakes, transfer) into a ServerStatusResponse.
+func ParseWGShowStatus(
+	iface, pubKeyOut, listenPortOut, endpointsOut, allowedIPsOut, handshakesOut, transferOut string,
+	uptimeSeconds int64,
+	now time.Time,
+) *api.ServerStatusResponse {
 	resp := &api.ServerStatusResponse{
 		Configured:    true,
 		Interface:     iface,
+		PublicKey:     strings.TrimSpace(pubKeyOut),
 		UptimeSeconds: uptimeSeconds,
 		Peers:         []api.PeerStatus{},
 	}
-
-	lines := strings.Split(strings.TrimSpace(dump), "\n")
-	if len(lines) == 0 || strings.TrimSpace(lines[0]) == "" {
-		resp.Configured = false
-		return resp, nil
+	if port, err := strconv.Atoi(strings.TrimSpace(listenPortOut)); err == nil && port > 0 {
+		resp.ListenPort = port
 	}
 
-	ifaceCols := strings.Split(lines[0], "\t")
-	if len(ifaceCols) >= 3 {
-		resp.PublicKey = strings.TrimSpace(ifaceCols[1])
-		if port, err := strconv.Atoi(strings.TrimSpace(ifaceCols[2])); err == nil {
-			resp.ListenPort = port
+	order := make([]string, 0)
+	peersByKey := make(map[string]*api.PeerStatus)
+	ensurePeer := func(pk string) *api.PeerStatus {
+		if p, ok := peersByKey[pk]; ok {
+			return p
 		}
+		p := &api.PeerStatus{PublicKey: pk}
+		peersByKey[pk] = p
+		order = append(order, pk)
+		return p
 	}
 
-	for _, rawLine := range lines[1:] {
+	for _, rawLine := range strings.Split(strings.TrimSpace(endpointsOut), "\n") {
 		line := strings.TrimSpace(rawLine)
 		if line == "" {
 			continue
 		}
 		cols := strings.Split(line, "\t")
-		if len(cols) < 7 {
+		if len(cols) < 2 {
 			continue
 		}
-		ep := strings.TrimSpace(cols[2])
-		if ep == "(none)" {
-			ep = ""
+		pk := strings.TrimSpace(cols[0])
+		if pk == "" {
+			continue
 		}
-		var allowed []string
-		if rawAllowed := strings.TrimSpace(cols[3]); rawAllowed != "" && rawAllowed != "(none)" {
-			for _, a := range strings.Split(rawAllowed, ",") {
-				if s := strings.TrimSpace(a); s != "" {
-					allowed = append(allowed, s)
+		p := ensurePeer(pk)
+		ep := strings.TrimSpace(cols[1])
+		if ep != "" && ep != "(none)" {
+			p.Endpoint = ep
+		}
+	}
+
+	for _, rawLine := range strings.Split(strings.TrimSpace(allowedIPsOut), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		cols := strings.Split(line, "\t")
+		if len(cols) < 2 {
+			continue
+		}
+		pk := strings.TrimSpace(cols[0])
+		if pk == "" {
+			continue
+		}
+		p := ensurePeer(pk)
+		rawAllowed := strings.TrimSpace(cols[1])
+		if rawAllowed != "" && rawAllowed != "(none)" {
+			fields := strings.FieldsFunc(rawAllowed, func(r rune) bool {
+				return r == ' ' || r == ',' || r == '\t'
+			})
+			for _, f := range fields {
+				if s := strings.TrimSpace(f); s != "" {
+					p.AllowedIPs = append(p.AllowedIPs, s)
 				}
 			}
 		}
+	}
 
-		var lastHS *time.Time
-		var agePtr *int64
-		connected := false
-		if hsEpoch, err := strconv.ParseInt(strings.TrimSpace(cols[4]), 10, 64); err == nil && hsEpoch > 0 {
+	for _, rawLine := range strings.Split(strings.TrimSpace(handshakesOut), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		cols := strings.Split(line, "\t")
+		if len(cols) < 2 {
+			continue
+		}
+		pk := strings.TrimSpace(cols[0])
+		if pk == "" {
+			continue
+		}
+		p := ensurePeer(pk)
+		if hsEpoch, err := strconv.ParseInt(strings.TrimSpace(cols[1]), 10, 64); err == nil && hsEpoch > 0 {
 			ts := time.Unix(hsEpoch, 0).UTC()
-			lastHS = &ts
+			p.LastHandshakeAt = &ts
 			age := int64(now.Sub(ts).Seconds())
 			if age < 0 {
 				age = 0
 			}
-			agePtr = &age
+			p.HandshakeAgeSeconds = &age
 			if now.Sub(ts) <= connectedHandshakeThreshold {
-				connected = true
+				p.Connected = true
 			}
 		}
+	}
 
-		rx, _ := strconv.ParseUint(strings.TrimSpace(cols[5]), 10, 64)
-		tx, _ := strconv.ParseUint(strings.TrimSpace(cols[6]), 10, 64)
+	for _, rawLine := range strings.Split(strings.TrimSpace(transferOut), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		cols := strings.Split(line, "\t")
+		if len(cols) < 3 {
+			continue
+		}
+		pk := strings.TrimSpace(cols[0])
+		if pk == "" {
+			continue
+		}
+		p := ensurePeer(pk)
+		rx, _ := strconv.ParseUint(strings.TrimSpace(cols[1]), 10, 64)
+		tx, _ := strconv.ParseUint(strings.TrimSpace(cols[2]), 10, 64)
+		p.RxBytes = rx
+		p.TxBytes = tx
 		resp.RxBytes += rx
 		resp.TxBytes += tx
-
-		resp.Peers = append(resp.Peers, api.PeerStatus{
-			PublicKey:           strings.TrimSpace(cols[0]),
-			Endpoint:            ep,
-			AllowedIPs:          allowed,
-			LastHandshakeAt:     lastHS,
-			HandshakeAgeSeconds: agePtr,
-			Connected:           connected,
-			RxBytes:             rx,
-			TxBytes:             tx,
-		})
 	}
-	return resp, nil
+
+	for _, pk := range order {
+		resp.Peers = append(resp.Peers, *peersByKey[pk])
+	}
+	return resp
 }

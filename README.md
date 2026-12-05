@@ -11,9 +11,8 @@ It enables orchestrators to dynamically provision isolated WireGuard servers, ma
 - **Zero-File Kernel Provisioning**: Configures the Linux kernel WireGuard interface (`wg0`) and pipes private keys and preshared keys strictly via `stdin` to `wg set` - zero secrets ever touch disk (`read_only: true` compatible).
 - **Fail-Closed L3 Firewall Isolation**: Loads default-`DROP` IPv4 and IPv6 `iptables` policies at startup before opening the control API or raising `wg0`, enforcing strict `wg0 <-> eth0` containment, `.0.0/24 <-> .0.0/24` peer isolation, and TCP MSS clamping.
 - **Live Peer Management**: Add, update, atomically rotate keys (`replacePublicKey`), or revoke peers in place via `POST /v1/peers` and `DELETE /v1/peers` without restarting the container or interrupting other tunnels.
-- **Control-Plane Hardening**: Binds the control API strictly to `WG_CONTROL_IFACE` (`eth0`) IPv4 (unreachable from VPN peers on `wg0`), optionally restricts `INPUT` rules to a single orchestrator IP (`WG_ORCHESTRATOR_IP`), and validates all 32-byte WireGuard keys and `/16`-scoped `AllowedIPs`.
-- **Kernel-Level Telemetry**: Parses `wg show <iface> dump` to expose per-peer connection status, handshake age, endpoint, and Rx/Tx byte counters.
-- **Zero Third-Party Dependencies**: Built purely on the Go standard library as a statically linked binary on `alpine:3.23`.
+- **Control-Plane Hardening**: Binds the control API strictly to `WG_CONTROL_IFACE` (`eth0`) IPv4 (unreachable from VPN peers on `wg0`), optionally restricts `INPUT` rules to a single orchestrator IP, and enforces a minimum 16-character Bearer token on all `/v1/*` API calls.
+- **Kernel Telemetry**: Queries `wg show <iface>` subcommands to expose per-peer connection status, handshake age, endpoint, and Rx/Tx byte counters.
 
 ---
 
@@ -23,11 +22,11 @@ It enables orchestrators to dynamically provision isolated WireGuard servers, ma
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `WIREGATE_AUTH_TOKEN` | `""` | Bearer token enforced on all `/v1/*` API calls (`Authorization: Bearer <token>`). **Required** (also accepts `VPN_AGENT_AUTH_TOKEN`). |
-| `WIREGATE_PORT` | `9100` | TCP port for the authenticated HTTP Control API, bound strictly to `WG_CONTROL_IFACE` IPv4 (also accepts `WG_AGENT_PORT`). |
+| `WIREGATE_AUTH_TOKEN` | `""` | Bearer token enforced on all `/v1/*` API calls (`Authorization: Bearer <token>`). **Required**, minimum 16 characters (also accepts `VPN_AGENT_AUTH_TOKEN`). |
+| `WIREGATE_PORT` | `9100` | TCP port (`1`-`65535`) for the authenticated HTTP Control API, bound strictly to `WG_CONTROL_IFACE` IPv4 (also accepts `WG_AGENT_PORT`). |
 | `WG_INTERFACE` | `wg0` | Kernel WireGuard interface name created and managed by WireGate. |
 | `WG_CONTROL_IFACE` | `eth0` | Container network interface used for control API binding, WireGuard UDP ingress, and `iptables` rules. |
-| `WG_ORCHESTRATOR_IP` | `""` | Optional IPv4 address of the orchestrator on `WG_CONTROL_IFACE`. When set, restricts `INPUT` on `WIREGATE_PORT` strictly to `<ip>/32`. |
+| `WG_ORCHESTRATOR_IP` | `""` | Optional IPv4 address (no CIDR suffix) of the orchestrator on `WG_CONTROL_IFACE`. When set, restricts `INPUT` on `WIREGATE_PORT` strictly to `<ip>/32`; refuses to start if malformed. |
 | `LOG_LEVEL` | `INFO` | Structured JSON log verbosity (`DEBUG`, `INFO`, `WARN`, `ERROR`). |
 
 ---
@@ -74,7 +73,7 @@ docker run -d \
 
 ## HTTP Control API
 
-All `/v1/*` endpoints require `Authorization: Bearer <token>`, enforce a `1 MiB` request body limit, and validate 32-byte base64 WireGuard keys and IPv4 `AllowedIPs` containment within the configured `/16` subnet.
+All `/v1/*` endpoints require `Authorization: Bearer <token>`, enforce a `1 MiB` request body limit, and validate 32-byte base64 WireGuard keys and non-overlapping IPv4 `/24`–`/32` `AllowedIPs` within the configured `/16` subnet (excluding `serverIp`). `POST /v1/peers` and `DELETE /v1/peers` return `409 Conflict` if called before the first successful `POST /v1/configure`.
 
 ### 1. Configure Server & Reconcile Peers
 
