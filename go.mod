@@ -1,3 +1,3 @@
 module github.com/SzomorXVigyor/WireGate
 
-go 1.26.2
+go 1.26.11
